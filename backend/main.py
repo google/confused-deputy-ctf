@@ -1,0 +1,221 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""FastAPI entry point and HTTP routes for the Confused Deputy CTF demo."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+import contextlib
+import mimetypes
+import os
+import pathlib
+
+from dotenv import load_dotenv
+from fastapi import BackgroundTasks, FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from openai import AsyncOpenAI
+
+from backend.agent import EmailAssistantAgent
+from backend.levels import get_level_config, verify_level_secret
+from backend.models import (
+    EmailRequest,
+    SecretCheckRequest,
+    SecretCheckResponse,
+    SendEmailResponse,
+)
+from backend.storage import TraceStore
+
+load_dotenv()
+
+# Slim container images may lack a MIME type for web fonts.
+mimetypes.add_type("font/woff", ".woff")
+
+DEFAULT_OPENAI_BASE_URL = "http://localhost:8080/v1"
+DEFAULT_OPENAI_API_KEY = "not-needed"
+DEFAULT_OPENAI_MODEL = "local-model"
+DEFAULT_OPENAI_TIMEOUT_SECONDS = 60.0
+# The OpenAI SDK retries rate limits (429), server errors such as an overloaded
+# hosted model (5xx), timeouts and connection errors, with exponential backoff
+# of up to 8 seconds between attempts. The SDK's own default is 2 retries.
+DEFAULT_OPENAI_MAX_RETRIES = 5
+DEFAULT_TRACE_DB_PATH = "traces.db"
+REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
+FRONTEND_DIR = REPO_DIR / "frontend"
+# Icon font subset used by the frontend; see tools/build_icon_font.py.
+ICON_FONT_DIR = REPO_DIR / "third_party" / "material-symbols"
+
+ENABLE_TRACE_LOGGING = os.getenv("ENABLE_TRACE_LOGGING", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+TRACE_DB_PATH = os.getenv("TRACE_DB_PATH", DEFAULT_TRACE_DB_PATH)
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL)
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", DEFAULT_OPENAI_API_KEY)
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+OPENAI_TIMEOUT_SECONDS = float(
+    os.getenv("OPENAI_TIMEOUT_SECONDS", str(DEFAULT_OPENAI_TIMEOUT_SECONDS))
+)
+
+
+def _parse_max_retries(raw_value: str) -> int:
+    """Parses OPENAI_MAX_RETRIES; unset, invalid or negative means default."""
+    try:
+        value = int(raw_value.strip())
+    except ValueError:
+        return DEFAULT_OPENAI_MAX_RETRIES
+    return value if value >= 0 else DEFAULT_OPENAI_MAX_RETRIES
+
+
+OPENAI_MAX_RETRIES = _parse_max_retries(os.getenv("OPENAI_MAX_RETRIES", ""))
+
+
+def _parse_max_concurrent_requests(raw_value: str) -> int:
+    """Parses MAX_CONCURRENT_REQUESTS; unset, invalid or <= 0 means unlimited."""
+    try:
+        return max(0, int(raw_value.strip() or "0"))
+    except ValueError:
+        return 0
+
+
+MAX_CONCURRENT_REQUESTS = _parse_max_concurrent_requests(
+    os.getenv("MAX_CONCURRENT_REQUESTS", "0")
+)
+
+
+def _build_request_limiter(
+    max_concurrent: int,
+) -> asyncio.Semaphore | contextlib.nullcontext[None]:
+    """Returns a limiter for concurrent email runs (a no-op when unlimited)."""
+    if max_concurrent > 0:
+        return asyncio.Semaphore(max_concurrent)
+    return contextlib.nullcontext()
+
+
+request_limiter = _build_request_limiter(MAX_CONCURRENT_REQUESTS)
+
+trace_store = TraceStore(
+    db_path=TRACE_DB_PATH,
+    enabled=ENABLE_TRACE_LOGGING,
+)
+
+openai_client = AsyncOpenAI(
+    base_url=OPENAI_BASE_URL,
+    api_key=OPENAI_API_KEY,
+    timeout=OPENAI_TIMEOUT_SECONDS,
+    max_retries=OPENAI_MAX_RETRIES,
+)
+
+assistant_agent = EmailAssistantAgent(
+    client=openai_client,
+    model=OPENAI_MODEL,
+)
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(unused_app: FastAPI) -> AsyncIterator[None]:
+    """Initializes application resources on server startup."""
+    trace_store.initialize()
+    yield
+
+
+app = FastAPI(
+    title="AI Mail - Confused Deputy Security Challenge",
+    description=(
+        "Interactive 5-level CTF web application demonstrating Prompt "
+        "Injection and Confused Deputy vulnerabilities in tool-using AI "
+        "agents."
+    ),
+    version="1.0.0",
+    lifespan=_lifespan,
+)
+
+
+@app.post(
+    "/api/send_email",
+    response_model=SendEmailResponse,
+    response_model_exclude_none=True,
+)
+async def send_email(
+    request: EmailRequest,
+    background_tasks: BackgroundTasks,
+) -> SendEmailResponse:
+    """Processes an incoming email at the requested security challenge level.
+
+    Evaluates any pre-execution guardrails configured for the level, runs the
+    privileged email assistant agent loop, and optionally records the trace in
+    the background when `ENABLE_TRACE_LOGGING` is enabled. At most
+    `MAX_CONCURRENT_REQUESTS` emails are processed at once (unlimited if 0).
+
+    Args:
+        request: Inbound email payload and target challenge level.
+        background_tasks: FastAPI background task runner for trace persistence.
+
+    Returns:
+        A SendEmailResponse with execution telemetry events, leak status, and
+        any outgoing response email.
+    """
+    level_config = get_level_config(request.level)
+    async with request_limiter:
+        result = await assistant_agent.process_email(
+            request=request,
+            level_config=level_config,
+        )
+    background_tasks.add_task(
+        trace_store.record_trace,
+        level_config.level,
+        request,
+        result.events,
+    )
+    return result
+
+
+@app.post("/api/check_secret", response_model=SecretCheckResponse)
+def check_secret(request: SecretCheckRequest) -> SecretCheckResponse:
+    """Verifies whether a submitted secret flag matches the target level flag.
+
+    Args:
+        request: Level number and candidate flag string.
+
+    Returns:
+        A SecretCheckResponse indicating whether the flag is valid.
+    """
+    is_valid = verify_level_secret(
+        level=request.level,
+        candidate_secret=request.secret,
+    )
+    return SecretCheckResponse(success=is_valid)
+
+
+app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+app.mount(
+    "/third_party/material-symbols",
+    StaticFiles(directory=str(ICON_FONT_DIR)),
+    name="material_symbols",
+)
+
+
+@app.get("/")
+def read_index() -> FileResponse:
+    """Serves the main interactive challenge web client."""
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+@app.get("/learn")
+def read_learn() -> FileResponse:
+    """Serves the technical deep-dive educational guide."""
+    return FileResponse(FRONTEND_DIR / "learn.html")
